@@ -1,0 +1,96 @@
+name: iOS Unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      APP_VARIANT: production
+      APP_PLATFORM: ios
+      IOS_BUILD_NUMBER: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Select latest Xcode
+        run: |
+          xcode=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Disable watchOS plugin for fast sideload build
+        working-directory: apps/mobile
+        run: |
+          node -e '
+            const fs = require("fs");
+            let s = fs.readFileSync("app.config.ts", "utf8");
+            s = s.replace(/"\.\/plugins\/with-watch-app",?/, "");
+            fs.writeFileSync("app.config.ts", s);
+          '
+
+      - name: Expo prebuild & CocoaPods
+        working-directory: apps/mobile
+        run: |
+          bunx expo prebuild --platform ios --clean --no-install
+          cd ios
+          command -v pod > /dev/null || sudo gem install cocoapods --no-document
+          pod install
+
+      - name: Build unsigned Release iphoneos app
+        working-directory: apps/mobile/ios
+        run: |
+          set -o pipefail
+          workspace=$(ls -d *.xcworkspace | head -1)
+          scheme="${workspace%.xcworkspace}"
+          echo "Building workspace=$workspace scheme=$scheme"
+          xcodebuild build \
+            -workspace "$workspace" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            > "$RUNNER_TEMP/build.log" 2>&1 || { tail -200 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -30 "$RUNNER_TEMP/build.log"
+
+      - name: Package clean unsigned IPA for free Apple ID sideloading
+        run: |
+          APP_PATH=$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" | head -1)
+          echo "Found app: $APP_PATH"
+          test -d "$APP_PATH"
+          rm -rf "$RUNNER_TEMP/ipa-stage"
+          mkdir -p "$RUNNER_TEMP/ipa-stage/Payload"
+          cp -R "$APP_PATH" "$RUNNER_TEMP/ipa-stage/Payload/"
+          APP_NAME=$(basename "$APP_PATH")
+          rm -rf "$RUNNER_TEMP/ipa-stage/Payload/$APP_NAME/PlugIns"
+          rm -rf "$RUNNER_TEMP/ipa-stage/Payload/$APP_NAME/Watch"
+          cd "$RUNNER_TEMP/ipa-stage"
+          zip -r -y "$RUNNER_TEMP/agentes-ios-unsigned.ipa" Payload
+          ls -lh "$RUNNER_TEMP/agentes-ios-unsigned.ipa"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentes-ios-unsigned-ipa
+          path: ${{ runner.temp }}/agentes-ios-unsigned.ipa
+          retention-days: 14
